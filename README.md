@@ -82,6 +82,12 @@ own domain.
 | [Design](docs/design/README.md) | How it works, and why |
 | [Development](docs/development.md) | Building, testing and releasing |
 
+## How it's built
+
+Lodestar is designed, directed and maintained by skydeval, with AI
+coding agents writing most of the code. Tests run in CI on every change,
+and the numbers in these docs were measured on a live instance.
+
 ## Licence
 
 MIT or Apache-2.0, at your option. See `LICENSE-MIT` and
