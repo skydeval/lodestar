@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Web pages on any site can call the public API from the browser (CORS).
+  The rules are in `Caddyfile`; if you copied them into a proxy of your
+  own, copy the new ones too.
+
 ## [0.2.0] - 2026-11-25
 
 ### Added

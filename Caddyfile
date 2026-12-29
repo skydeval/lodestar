@@ -20,11 +20,14 @@
 	}
 
 	# The reads. `/ops/*` and the refresh request are not among them.
+	# Pages on any site may call them (CORS): there is nothing to sign in
+	# to, so a page learns only what anyone could.
 	@read {
 		method GET HEAD
 		path /account/* /accounts /handle/* /did:plc:*
 	}
 	handle @read {
+		header Access-Control-Allow-Origin *
 		reverse_proxy api:8080
 	}
 	@batch {
@@ -32,7 +35,26 @@
 		path /accounts
 	}
 	handle @batch {
+		header Access-Control-Allow-Origin *
 		reverse_proxy api:8080
+	}
+	# A browser asks first before it sends JSON. Answered here, and
+	# remembered by the browser for up to a day.
+	@preflight {
+		method OPTIONS
+		header Origin *
+		header Access-Control-Request-Method *
+		path /account/* /accounts /handle/* /did:plc:*
+		not path /account/*/refresh
+	}
+	handle @preflight {
+		header {
+			Access-Control-Allow-Origin *
+			Access-Control-Allow-Methods "GET, HEAD, POST"
+			Access-Control-Allow-Headers *
+			Access-Control-Max-Age 86400
+		}
+		respond 204
 	}
 
 	respond 404

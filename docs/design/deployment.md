@@ -138,9 +138,17 @@ live in the proxy, in the repository's [Caddyfile](../../Caddyfile):
 |---|---|
 | `/` | redirect to `/status/` |
 | `/status*` | the status page |
-| `GET`/`HEAD` `/account/*`, `/handle/*`, `/did:plc:*` | the API |
+| `GET`/`HEAD` `/account/*`, `/accounts`, `/handle/*`, `/did:plc:*` | the API |
 | `POST /accounts` | the API |
+| `OPTIONS` on those API paths, from a browser | answered by the proxy (CORS) |
 | anything else, including `/ops/*` and `POST …/refresh` | 404 |
+
+**Browsers** may call the public API paths from a page on any site: the
+proxy adds `Access-Control-Allow-Origin: *` to their answers. There are
+no cookies or sign-in for a page to misuse. The proxy answers preflight
+requests itself, so they never reach the API. Each visitor's browser
+calls from its own address, so a rule that admits only certain addresses
+also keeps browsers out.
 
 **By default** the compose file runs Caddy with these rules, and the
 status page with it, so a new install has a safe public face from its

@@ -21,6 +21,14 @@ The refresh request makes lodestar contact other servers on demand, and
 the ops endpoints name the control handles and internals, so the
 proxy rules keep them private.
 
+A page on any site can call the public endpoints from the browser: the
+proxy rules allow every origin (CORS).
+
+```js
+const r = await fetch("https://lodestar.example.com/handle/alice.example.com");
+const answer = await r.json();
+```
+
 ## Freshness
 
 Every account answer carries the PLC source's position as `source`, so
