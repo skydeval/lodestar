@@ -277,13 +277,20 @@ pub(super) async fn save_changes(client: &Client, changes: &[Change]) -> Result<
 async fn settle_failing_domain(client: &Client, domain: &str) -> Result<()> {
     let settled = client
         .execute(
-            "WITH settled AS ( \
+            // Accounts first, then the queue, each in DID order, as every
+            // other writer of both does.
+            "WITH held AS ( \
+                 SELECT a.did FROM verify_due v JOIN accounts a ON a.did = v.did \
+                 WHERE v.kind = 0 AND v.domain = $1 AND a.handle_status <> $3 \
+                 ORDER BY a.did FOR UPDATE OF a), \
+             settled AS ( \
                  UPDATE accounts a SET handle_status = $2, handle_checked_at = now() \
-                 FROM verify_due v \
-                 WHERE v.kind = 0 AND v.domain = $1 AND a.did = v.did AND a.handle_status <> $3 \
-                 RETURNING a.did), \
+                 FROM held h WHERE a.did = h.did RETURNING a.did), \
+             queued AS ( \
+                 SELECT v.did FROM verify_due v JOIN settled s ON s.did = v.did \
+                 WHERE v.kind = 0 ORDER BY v.did FOR UPDATE OF v), \
              cleared AS (DELETE FROM check_failures f USING settled s WHERE f.did = s.did AND f.kind = 0) \
-             DELETE FROM verify_due v USING settled s WHERE v.did = s.did AND v.kind = 0",
+             DELETE FROM verify_due v USING queued q WHERE v.did = q.did AND v.kind = 0",
             &[&domain, &db::HANDLE_UNREACHABLE, &db::HANDLE_VERIFIED],
         )
         .await
@@ -503,6 +510,7 @@ async fn queue_documents(client: &Client, refresh_secs: f64) -> Result<()> {
         .execute(
             "INSERT INTO verify_due (kind, reason, due_at, did) \
              SELECT 1::int2, $1::int2, next_attempt_at, did FROM check_failures WHERE kind = 1 AND next_attempt_at <= now() \
+             ORDER BY did \
              ON CONFLICT (did, kind) DO NOTHING",
             &[&queue::REASON_RETRY],
         )
@@ -514,6 +522,7 @@ async fn queue_documents(client: &Client, refresh_secs: f64) -> Result<()> {
              SELECT 1::int2, $1::int2, w.did FROM web_documents w \
              WHERE w.last_fetch_at <= now() - make_interval(secs => $2::float8) \
                AND NOT EXISTS (SELECT 1 FROM check_failures f WHERE f.did = w.did AND f.kind = 1) \
+             ORDER BY w.did \
              ON CONFLICT (did, kind) DO NOTHING",
             &[&queue::REASON_REFRESH, &refresh_secs],
         )
@@ -620,6 +629,7 @@ async fn queue_retries(client: &Client) -> Result<u64> {
             "INSERT INTO verify_due (kind, reason, due_at, did) \
              SELECT $1::int2, CASE WHEN nothing_at IS NOT NULL THEN $3::int2 ELSE $2::int2 END, next_attempt_at, did \
              FROM check_failures WHERE kind = 0 AND next_attempt_at <= now() \
+             ORDER BY did \
              ON CONFLICT (did, kind) DO UPDATE SET reason = LEAST(verify_due.reason, EXCLUDED.reason), \
                  due_at = LEAST(verify_due.due_at, EXCLUDED.due_at)",
             &[&KIND_HANDLE, &queue::REASON_RETRY, &queue::REASON_CONFIRM],
@@ -957,23 +967,8 @@ pub async fn run(opts: Opts, mut stop: watch::Receiver<bool>) -> Result<()> {
                     (key, domain, result)
                 });
             }
-            if !dead.is_empty() {
-                control
-                    .execute(
-                        "DELETE FROM verify_due WHERE kind = $2 AND did = ANY($1)",
-                        &[&dead, &KIND_HANDLE],
-                    )
-                    .await?;
-            }
-            if !learned.0.is_empty() {
-                control
-                    .execute(
-                        "UPDATE verify_due v SET domain = t.domain FROM UNNEST($1::bytea[], $2::text[]) AS t(did, domain) \
-                         WHERE v.did = t.did AND v.kind = $3",
-                        &[&learned.0, &learned.1, &KIND_HANDLE],
-                    )
-                    .await?;
-            }
+            queue::drop_handles(&control, &dead).await?;
+            queue::set_domains(&control, &learned.0, &learned.1).await?;
             // A pass is kept short: requests from consumers and changed
             // claims wait on it. What it did not reach, the next pass
             // reaches sooner, since it reads past what this one learned.
@@ -1347,5 +1342,103 @@ mod tests {
             .unwrap()
             .get(0);
         assert_eq!(left, 1);
+    }
+
+    /// Every bulk write of the queue takes its rows in DID order. With the
+    /// first row held by someone else, a writer waits there and holds none
+    /// of the rest: that is what keeps two writers from a deadlock.
+    #[tokio::test]
+    async fn bulk_writes_of_the_queue_take_rows_in_did_order() {
+        let Some(client) = crate::testdb::fresh().await else {
+            return;
+        };
+        let watcher = crate::testdb::beside(&client).await;
+        let mut holder = crate::testdb::beside(&client).await;
+        client
+            .batch_execute(
+                "INSERT INTO accounts (created_at, method, status, handle_status, did, handle_claim) \
+                     SELECT now(), 0, 0, 4, int4send(n), n || '.dead.example' FROM generate_series(1, 60) n; \
+                 INSERT INTO verify_due (kind, reason, did, domain) \
+                     SELECT 0, 42, int4send(n), 'dead.example' FROM generate_series(1, 60) n ORDER BY md5(n::text); \
+                 INSERT INTO check_failures (kind, next_attempt_at, did) \
+                     SELECT 0, now(), int4send(n) FROM generate_series(1, 60) n ORDER BY md5(n::text);",
+            )
+            .await
+            .unwrap();
+        // Highest first, so an unordered write starts at the wrong end.
+        let dids: Vec<Vec<u8>> = (1..=60i32)
+            .rev()
+            .map(|n| n.to_be_bytes().to_vec())
+            .collect();
+        let domains = vec!["dead.example".to_owned(); 60];
+        let items: Vec<queue::Item> = dids
+            .iter()
+            .map(|d| queue::Item {
+                did: d,
+                kind: KIND_HANDLE,
+                listed: false,
+                domain: None,
+            })
+            .collect();
+        let pid = crate::testdb::pid(&client).await;
+        for write in ["push", "domains", "retries", "settle", "drop"] {
+            let table = if write == "settle" {
+                "accounts"
+            } else {
+                "verify_due"
+            };
+            let tx = holder.transaction().await.unwrap();
+            tx.execute(
+                &format!("SELECT 1 FROM {table} WHERE did = int4send(1) FOR UPDATE"),
+                &[],
+            )
+            .await
+            .unwrap();
+            let writing = async {
+                match write {
+                    "push" => queue::push(&client, queue::REASON_EVENT, &items)
+                        .await
+                        .map(drop),
+                    "domains" => queue::set_domains(&client, &dids, &domains).await.map(drop),
+                    "retries" => queue_retries(&client).await.map(drop),
+                    "settle" => settle_failing_domain(&client, "dead.example").await,
+                    _ => queue::drop_handles(&client, &dids).await.map(drop),
+                }
+            };
+            let looking = async {
+                crate::testdb::blocked(&watcher, pid).await;
+                let mut free = Vec::new();
+                for t in ["accounts", "verify_due"] {
+                    let sql = format!("SELECT did FROM {t} FOR UPDATE SKIP LOCKED");
+                    free.push(watcher.query(&sql, &[]).await.unwrap().len());
+                }
+                tx.commit().await.unwrap();
+                free
+            };
+            let (written, free) = tokio::join!(writing, looking);
+            written.unwrap();
+            let expected = if write == "settle" {
+                [59, 60]
+            } else {
+                [60, 59]
+            };
+            assert_eq!(free, expected, "{write} held rows out of order");
+            if write == "settle" {
+                // It empties the queue; the next write needs it full.
+                client
+                    .execute(
+                        "INSERT INTO verify_due (kind, reason, did) SELECT 0, 42, int4send(n) FROM generate_series(1, 60) n",
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+        let left: i64 = client
+            .query_one("SELECT count(*) FROM verify_due", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(left, 0);
     }
 }

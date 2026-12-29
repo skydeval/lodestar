@@ -15,6 +15,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The rules are in `Caddyfile`; if you copied them into a proxy of your
   own, copy the new ones too.
 
+### Fixed
+
+- The ingest and verification roles no longer deadlock in Postgres over
+  the work queue, which stopped and restarted them, at times many times
+  an hour. Bulk writes take their rows in one order, and a role that
+  starts while another is at work waits its turn at the schema.
+
 ### Security
 
 - `serde_json` updated for RUSTSEC-2026-0650: a `did:web` document, or

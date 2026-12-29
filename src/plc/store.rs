@@ -225,7 +225,10 @@ pub async fn apply_page(
     let (mut rd_did, mut rd_seq) = (Vec::new(), Vec::new());
 
     let mut claims: Vec<Item> = Vec::new();
-    for (did, id) in ids.iter().filter(|(_, i)| i.dirty) {
+    // In DID order, the order every bulk write takes its rows in.
+    let mut dirty: Vec<_> = ids.iter().filter(|(_, i)| i.dirty).collect();
+    dirty.sort_unstable_by_key(|(did, _)| *did);
+    for (did, id) in dirty {
         let status = match id.status {
             Status::Active => db::STATUS_ACTIVE,
             Status::Tombstoned => db::STATUS_TOMBSTONED,

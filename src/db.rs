@@ -1,6 +1,9 @@
 //! Connection and schema.
 
+use std::time::Duration;
+
 use anyhow::{Context, Result};
+use tokio_postgres::error::SqlState;
 use tokio_postgres::{Client, NoTls};
 
 pub const METHOD_PLC: i16 = 0;
@@ -43,6 +46,10 @@ pub async fn connect(url: &str) -> Result<Client> {
 const SCHEMA: &str = r#"
 -- Every role runs this when it starts. One at a time.
 SELECT pg_advisory_xact_lock(7106501);
+-- The other roles may be at work on these tables, holding one and waiting
+-- for another. Give way well inside Postgres's one-second deadlock check;
+-- `init` tries again.
+SET LOCAL lock_timeout = '300ms';
 
 CREATE TABLE IF NOT EXISTS pds_endpoints (
     id       integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -375,12 +382,36 @@ SELECT lodestar_did(h.did) AS did, h.seq, h.changed_at, h.handle_claim, p.endpoi
 FROM identity_history h LEFT JOIN pds_endpoints p ON p.id = h.pds_id;
 "#;
 
+/// Tries at the schema before one that waits as long as it takes.
+const SCHEMA_TRIES: u32 = 60;
+
 pub async fn init(client: &Client) -> Result<()> {
-    client
-        .batch_execute(SCHEMA)
+    for n in 1..=SCHEMA_TRIES {
+        match in_transaction(client, SCHEMA).await {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if e.code() == Some(&SqlState::LOCK_NOT_AVAILABLE)
+                    || e.code() == Some(&SqlState::T_R_DEADLOCK_DETECTED) =>
+            {
+                tracing::debug!(n, "the tables are busy; trying the schema again");
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            Err(e) => return Err(e).context("creating schema"),
+        }
+    }
+    tracing::warn!("the tables stayed busy; waiting for them to create the schema");
+    let patient = SCHEMA.replace("SET LOCAL lock_timeout = '300ms';", "");
+    in_transaction(client, &patient)
         .await
-        .context("creating schema")?;
-    Ok(())
+        .context("creating schema")
+}
+
+async fn in_transaction(client: &Client, sql: &str) -> Result<(), tokio_postgres::Error> {
+    let done = client.batch_execute(&format!("BEGIN; {sql} COMMIT;")).await;
+    if done.is_err() {
+        client.batch_execute("ROLLBACK").await?;
+    }
+    done
 }
 
 #[cfg(test)]
@@ -393,6 +424,37 @@ mod tests {
             return;
         };
         init(&client).await.unwrap();
+    }
+
+    /// A role starting while another is between two tables: the running
+    /// one goes on, and the schema waits its turn.
+    #[tokio::test]
+    async fn the_schema_gives_way_to_a_role_at_work() {
+        let Some(mut working) = crate::testdb::fresh().await else {
+            return;
+        };
+        let starting = crate::testdb::beside(&working).await;
+        // Were they to deadlock, the role at work would find it first and
+        // be the one stopped.
+        working
+            .batch_execute("SET deadlock_timeout = '600ms'")
+            .await
+            .unwrap();
+        let tx = working.transaction().await.unwrap();
+        tx.execute("INSERT INTO listed (did) VALUES ('\\x01')", &[])
+            .await
+            .unwrap();
+        let schema = tokio::spawn(async move { init(&starting).await });
+        // Long enough for the schema to be waiting for `listed`.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        tx.execute("UPDATE sync_state SET cursor = 1", &[])
+            .await
+            .unwrap();
+        tx.execute("DELETE FROM verify_due", &[]).await.unwrap();
+        // Past the deadlock check, still holding both.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        tx.commit().await.unwrap();
+        schema.await.unwrap().unwrap();
     }
 
     #[tokio::test]

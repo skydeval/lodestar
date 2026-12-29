@@ -157,6 +157,9 @@ struct Sub<'a> {
     source: String,
 }
 
+/// In DID order: the other subscription marks many of the same ones.
+const MARK_LISTED: &str = "INSERT INTO listed (did) SELECT d FROM UNNEST($1::bytea[]) AS t(d) ORDER BY d ON CONFLICT DO NOTHING";
+
 /// Turn a batch of events into scheduled work and listed marks, and commit
 /// it with the position.
 async fn apply(client: &mut Client, sub: &Sub<'_>, events: &[Event], time: i64) -> Result<()> {
@@ -226,15 +229,14 @@ async fn apply(client: &mut Client, sub: &Sub<'_>, events: &[Event], time: i64) 
         }
     }
     work.truncate(room.max(0) as usize);
-    queue::push(&tx, queue::REASON_EVENT, &work).await?;
+    // The mark first, then the queue: a did:web's document is stored in
+    // that order, and two orders could wait on each other.
     if !mark.is_empty() {
-        tx.execute(
-            "INSERT INTO listed (did) SELECT unnest($1::bytea[]) ON CONFLICT DO NOTHING",
-            &[&mark],
-        )
-        .await
-        .context("marking listed")?;
+        tx.execute(MARK_LISTED, &[&mark])
+            .await
+            .context("marking listed")?;
     }
+    queue::push(&tx, queue::REASON_EVENT, &work).await?;
     tx.execute(
         "UPDATE sync_state SET origin = $2, cursor = GREATEST(cursor, $3), phase = 'live', tip_at = now() WHERE source = $1",
         &[&sub.source, &sub.url, &time],
@@ -524,6 +526,43 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two subscriptions mark many of the same DIDs. One that meets
+    /// another's unfinished mark waits there, having made none past it.
+    #[tokio::test]
+    async fn marks_are_made_in_did_order() {
+        let Some(client) = crate::testdb::fresh().await else {
+            return;
+        };
+        let watcher = crate::testdb::beside(&client).await;
+        let mut holder = crate::testdb::beside(&client).await;
+        let tx = holder.transaction().await.unwrap();
+        tx.execute("INSERT INTO listed (did) VALUES (int4send(1))", &[])
+            .await
+            .unwrap();
+        let dids: Vec<Vec<u8>> = (1..=20i32)
+            .rev()
+            .map(|n| n.to_be_bytes().to_vec())
+            .collect();
+        let pid = crate::testdb::pid(&client).await;
+        let marking = async { client.execute(MARK_LISTED, &[&dids]).await };
+        let looking = async {
+            crate::testdb::blocked(&watcher, pid).await;
+            watcher
+                .batch_execute("SET lock_timeout = '200ms'")
+                .await
+                .unwrap();
+            // Fails if the waiting writer has already made this mark.
+            let last = watcher
+                .execute("INSERT INTO listed (did) VALUES (int4send(20))", &[])
+                .await;
+            tx.commit().await.unwrap();
+            last
+        };
+        let (marked, last) = tokio::join!(marking, looking);
+        last.unwrap();
+        assert_eq!(marked.unwrap(), 18);
+    }
 
     #[test]
     fn events_are_read_from_the_envelope() {

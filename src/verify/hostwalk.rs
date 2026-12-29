@@ -149,7 +149,7 @@ async fn apply_page(client: &Client, dids: &[String], web_left: &mut usize) -> R
     let marked = client
         .execute(
             "INSERT INTO listed (did) SELECT a.did FROM accounts a WHERE a.did = ANY($1) \
-             ON CONFLICT (did) DO NOTHING",
+             ORDER BY a.did ON CONFLICT (did) DO NOTHING",
             &[&keys],
         )
         .await
