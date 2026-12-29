@@ -13,6 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The rules are in `Caddyfile`; if you copied them into a proxy of your
   own, copy the new ones too.
 
+### Security
+
+- `serde_json` updated for RUSTSEC-2026-0650: a `did:web` document, or
+  a host's listing, could be written to overflow the stack and crash the
+  verification role. Also cleared: RUSTSEC-2026-0649 and
+  RUSTSEC-2026-0659.
+
 ## [0.2.0] - 2026-11-25
 
 ### Added

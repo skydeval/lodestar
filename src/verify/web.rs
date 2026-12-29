@@ -333,6 +333,21 @@ mod tests {
 
     const DID: &str = "did:web:example.com";
 
+    /// RUSTSEC-2026-0650: nesting hidden inside a string that serde_json
+    /// reads as JSON of its own once got past its depth limit and
+    /// overflowed the stack. Whoever runs a did:web's host writes this.
+    #[test]
+    fn a_document_nested_to_overflow_the_stack_is_refused() {
+        let mut nested = "1".to_owned();
+        for _ in 0..400 {
+            let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+                .replace('\\', "\\u005c")
+                .replace('"', "\\u0022");
+            nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+        }
+        assert!(read(DID, &nested).is_none());
+    }
+
     #[tokio::test]
     async fn a_document_failing_past_its_grace_makes_the_account_unresolvable() {
         let Some(mut client) = crate::testdb::fresh().await else {
