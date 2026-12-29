@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-29
+
 ### Added
 
 - Web pages on any site can call the public API from the browser (CORS).
@@ -188,6 +190,7 @@ with every handle verified: the whole network in under 30 GB.
   and a release workflow that builds the image from a tag.
 - Licensed under MIT or Apache-2.0.
 
-[Unreleased]: https://github.com/skydeval/lodestar/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/skydeval/lodestar/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/skydeval/lodestar/releases/tag/v0.2.1
 [0.2.0]: https://github.com/skydeval/lodestar/releases/tag/v0.2.0
 [0.1.0]: https://github.com/skydeval/lodestar/releases/tag/v0.1.0
